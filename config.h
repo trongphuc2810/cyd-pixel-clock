@@ -9,9 +9,12 @@
 
 // Auto-Brightness limits
 #define BRIGHT_MIN_PCT  3       // Minimum 3% in dark
-#define BRIGHT_MAX_PCT  90      // Maximum 90% in bright light
-#define LDR_BRIGHT_ADC  200     // ADC value in bright light
-#define LDR_DARK_ADC    1700    // ADC value in dark room (calibrated on CYD)
+#define BRIGHT_MAX_PCT  25      // Max 25% — dim desk companion, never blinding
+#define LDR_BRIGHT_ADC  500     // ADC value when ambient is bright/comfortable
+#define LDR_DARK_ADC    1600    // ADC value in a dark room (calibrated on this CYD:
+                                //   lights on ~7, lights off ~880)
+#define LDR_CURVE_GAMMA 0.65f   // <1 = concave: dim quickly, then flatten
+#define LDR_DEADBAND    120     // ignore ADC drift smaller than this (anti-flicker)
 
 // Touch Controller (XPT2046 over HSPI)
 #define TOUCH_CS        33
@@ -29,7 +32,7 @@
 // ============================================================================
 // Firmware & OTA Configuration
 // ============================================================================
-#define FIRMWARE_VERSION "v1.0.8"
+#define FIRMWARE_VERSION "v1.1.13-companion"
 #define GITHUB_REPO      "trongphuc2810/cyd-pixel-clock"
 
 // ============================================================================
@@ -53,3 +56,9 @@
 #define COLOR_GRAY_MID   0x8410 // ~#888888
 #define COLOR_GRAY_LIGHT 0xC618 // ~#CCCCCC
 #define COLOR_DIVIDER    0x2965 // ~#2A2A2A
+#define COLOR_RED        0xF800 // Crisp Vivid Red #FF0000 (Sports Accent)
+#define COLOR_GREEN      0x076E // Vivid Emerald Green #00E676 (Status Online)
+#define COLOR_GOLD_BASE  0xD502 // Rich Warm Deep Gold #DAA014
+#define COLOR_GOLD_WARM  0xFE03 // Bright Sunny Gold #FFC31E
+#define COLOR_GOLD_SHINE 0xFF4E // Luminous Gold Sheen #FFE778
+#define COLOR_GOLD_PEAK  0xFFFF // Specular Pure Shine #FFFFFF

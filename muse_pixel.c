@@ -61,7 +61,7 @@ typedef struct {
 static const scheme_t SCHEMES[MUSE_MODE_COUNT] = {
     [MUSE_MODE_BOOT]      = { { 0xffffff, 0xcfe0ff, 0x8fa8ff, 0x5a5fe0 }, 0xa9c0ff },
     [MUSE_MODE_IDLE]      = { { 0xf4e8ff, 0xc7a4ff, 0x9a6bff, 0x5b3fd9 }, 0xa77dff },
-    [MUSE_MODE_LISTENING] = { { 0xe8faff, 0x8fdcff, 0x3fa2ff, 0x2a5bd7 }, 0x5cb8ff },
+    [MUSE_MODE_LISTENING] = { { 0xeafff2, 0x9df58a, 0x36c94f, 0x146b2b }, 0x5cf06a },
     [MUSE_MODE_THINKING]  = { { 0xffe6ff, 0xff9cf0, 0xd35bff, 0x7a2bd9 }, 0xe07bff },
     [MUSE_MODE_SPEAKING]  = { { 0xeafff4, 0x9ff5cf, 0x3fd9a0, 0x1f9a7a }, 0x6ff0bf },
     [MUSE_MODE_ERROR]     = { { 0xffd6d6, 0xff6b6b, 0xc7304a, 0x6b1a3a }, 0xff5c5c },
@@ -70,6 +70,8 @@ static const scheme_t SCHEMES[MUSE_MODE_COUNT] = {
     [MUSE_MODE_BORED]     = { { 0xdfe6f2, 0x8ea0c2, 0x4a587d, 0x1f2638 }, 0x6e82a8 },
     [MUSE_MODE_LAPTOP]    = { { 0xebffff, 0x7fe3ff, 0x22aee0, 0x0c4d70 }, 0x38d4f8 },
     [MUSE_MODE_EATING]    = { { 0xfff0e6, 0xffb385, 0xe06028, 0x752608 }, 0xff7e3d },
+    [MUSE_MODE_WORKOUT]   = { { 0xfffae6, 0xffd280, 0xff8c00, 0x8a4500 }, 0xff9f1a },
+    [MUSE_MODE_WALK]      = { { 0xf0faff, 0x9de0ff, 0x38b0ff, 0x1a58a6 }, 0x47b8ff },
 };
 
 /* Cream fur and a peach face. */
@@ -1015,6 +1017,155 @@ static void draw_boba_snack(float cx, float cy, float t)
     px(bx - 2, by - 4, C_ACC);
 }
 
+
+static void draw_barbell_workout(const avatar_t *j, float t, float top, float ay)
+{
+    float cx = j->cx;
+    float cy = j->cy;
+    float adx = j->a;
+
+    // 1. Sporty Headband across forehead (Red/Coral + Crisp white center stripe)
+    int hbx = iround(cx);
+    int hby = iround(top) + 2;
+    for (int x = hbx - 8; x <= hbx + 8; x++) {
+        px(x, hby, C_OUT);
+        px(x, hby + 1, C_ACC); // Accent color (Orange/Coral)
+        px(x, hby + 2, C_WHITE); // White athletic stripe
+        px(x, hby + 3, C_OUT);
+    }
+
+    // 2. Barbell curl animation
+    float curl = 0.5f + 0.5f * sinf(t * 5.0f);
+    int bar_y = iround(cy + 4.0f - curl * 7.0f);
+
+    // COMPACT BARBELL: Bring weights closer in (spans cx - 18 to cx + 18)
+    int bar_x0 = iround(cx - 18.0f);
+    int bar_x1 = iround(cx + 18.0f);
+
+    // 3. Natural Arms bending at elbows from shoulders:
+    int sh_lx = iround(cx - adx + 2.0f);
+    int sh_ly = iround(ay - 1.0f);
+    int el_lx = iround(cx - adx);
+    int el_ly = bar_y + 3;
+    int hd_lx = iround(cx - 6.0f);
+    int hd_ly = bar_y;
+
+    int sh_rx = iround(cx + adx - 2.0f);
+    int sh_ry = iround(ay - 1.0f);
+    int el_rx = iround(cx + adx);
+    int el_ry = bar_y + 3;
+    int hd_rx = iround(cx + 6.0f);
+    int hd_ry = bar_y;
+
+    #define DRAW_TUBE(x0, y0, x1, y1) do { \
+        int dx = abs(x1 - x0), dy = abs(y1 - y0); \
+        int steps = (dx > dy ? dx : dy) * 2; \
+        for (int s = 0; s <= steps; s++) { \
+            float frac = (steps > 0) ? ((float)s / steps) : 0.0f; \
+            int xx = iround(x0 + (x1 - x0) * frac); \
+            int yy = iround(y0 + (y1 - y0) * frac); \
+            for (int oy = -1; oy <= 1; oy++) { \
+                for (int ox = -1; ox <= 1; ox++) { \
+                    bool edge = (ox == -1 || ox == 1 || oy == -1 || oy == 1); \
+                    px(xx + ox, yy + oy, edge ? C_OUT : C_BL); \
+                } \
+            } \
+        } \
+    } while(0)
+
+    // Left arm: shoulder -> elbow -> hand
+    DRAW_TUBE(sh_lx, sh_ly, el_lx, el_ly);
+    DRAW_TUBE(el_lx, el_ly, hd_lx, hd_ly);
+
+    // Right arm: shoulder -> elbow -> hand
+    DRAW_TUBE(sh_rx, sh_ry, el_rx, el_ry);
+    DRAW_TUBE(el_rx, el_ry, hd_rx, hd_ry);
+    #undef DRAW_TUBE
+
+    // 4. Barbell shaft (solid chrome bar with dark outlines):
+    for (int x = bar_x0; x <= bar_x1; x++) {
+        px(x, bar_y - 1, C_OUT);
+        px(x, bar_y,     C_SHINE);
+        px(x, bar_y + 1, C_OUT);
+    }
+
+    // 5. --- LEFT END: 2 PLATES (1 BIG + 1 SMALL) BROUGHT CLOSER IN ---
+    // Plate 1: BIG PLATE (inside, x = bar_x0 + 5..bar_x0 + 7, height 12px)
+    int bp_x = bar_x0 + 6;
+    for (int y = bar_y - 6; y <= bar_y + 6; y++) {
+        for (int x = bp_x - 1; x <= bp_x + 1; x++) {
+            bool edge = (y == bar_y - 6 || y == bar_y + 6 || x == bp_x - 1 || x == bp_x + 1);
+            px(x, y, edge ? C_OUT : C_BD);
+        }
+    }
+    // Silver shaft gap: x = bar_x0 + 3..bar_x0 + 4 (2px visible gap)
+
+    // Plate 2: SMALL PLATE (outside, x = bar_x0 + 1..bar_x0 + 2, height 8px)
+    int sp_x = bar_x0 + 1;
+    for (int y = bar_y - 4; y <= bar_y + 4; y++) {
+        for (int x = sp_x; x <= sp_x + 1; x++) {
+            bool edge = (y == bar_y - 4 || y == bar_y + 4 || x == sp_x || x == sp_x + 1);
+            px(x, y, edge ? C_OUT : C_BM);
+        }
+    }
+    // End stopper / collar:
+    px(bar_x0, bar_y - 1, C_OUT);
+    px(bar_x0, bar_y + 1, C_OUT);
+
+    // 6. --- RIGHT END: 2 PLATES (1 BIG + 1 SMALL) BROUGHT CLOSER IN ---
+    // Plate 1: BIG PLATE (inside, x = bar_x1 - 7..bar_x1 - 5, height 12px)
+    int rbp_x = bar_x1 - 6;
+    for (int y = bar_y - 6; y <= bar_y + 6; y++) {
+        for (int x = rbp_x - 1; x <= rbp_x + 1; x++) {
+            bool edge = (y == bar_y - 6 || y == bar_y + 6 || x == rbp_x - 1 || x == rbp_x + 1);
+            px(x, y, edge ? C_OUT : C_BD);
+        }
+    }
+    // Silver shaft gap: x = bar_x1 - 4..bar_x1 - 3 (2px visible gap)
+
+    // Plate 2: SMALL PLATE (outside, x = bar_x1 - 2..bar_x1 - 1, height 8px)
+    int rsp_x = bar_x1 - 1;
+    for (int y = bar_y - 4; y <= bar_y + 4; y++) {
+        for (int x = rsp_x - 1; x <= rsp_x; x++) {
+            bool edge = (y == bar_y - 4 || y == bar_y + 4 || x == rsp_x - 1 || x == rsp_x);
+            px(x, y, edge ? C_OUT : C_BM);
+        }
+    }
+    // End stopper / collar:
+    px(bar_x1, bar_y - 1, C_OUT);
+    px(bar_x1, bar_y + 1, C_OUT);
+
+    // 7. Paws gripping the bar (overhand grip):
+    for (int i = 0; i < 2; i++) {
+        int px_c = (i == 0) ? hd_lx : hd_rx;
+        for (int py = bar_y - 2; py <= bar_y + 2; py++) {
+            for (int px_pos = px_c - 2; px_pos <= px_c + 2; px_pos++) {
+                bool edge = (py == bar_y - 2 || py == bar_y + 2 || px_pos == px_c - 2 || px_pos == px_c + 2);
+                px(px_pos, py, edge ? C_OUT : C_BH);
+            }
+        }
+    }
+
+    // 8. Sweat droplets flying off when lifting high
+    if (curl > 0.4f) {
+        int drop_x = iround(cx + 10.0f);
+        int drop_y = iround(top + 4.0f);
+        px(drop_x, drop_y, C_ACC);
+        px(drop_x + 1, drop_y + 1, C_WHITE);
+    }
+}
+
+static void draw_walk_effects(float cx, float cy, float t, float walk_dir)
+{
+    int dust_x = iround(cx + (walk_dir > 0 ? -10.0f : 10.0f));
+    int dust_y = 57;
+    int phase = ((int)(t * 8.0f)) % 2;
+    if (phase == 0) {
+        px(dust_x, dust_y, C_OUT2);
+        px(dust_x - 1, dust_y - 1, C_BM);
+    }
+}
+
 void muse_pixel_render(const muse_pose_t *p)
 {
     static bool s_luts;
@@ -1071,10 +1222,24 @@ void muse_pixel_render(const muse_pose_t *p)
         break;
     case MUSE_MODE_EATING:
         breathe_rate = 1.8f;
-        /* gentle happy rocking while munching */
         bob = sinf(t * 4.0f) * 0.7f;
         lean = sinf(t * 2.0f) * 0.8f;
         break;
+    case MUSE_MODE_WORKOUT: {
+        breathe_rate = 3.5f;
+        float curl = 0.5f + 0.5f * sinf(t * 5.0f);
+        bob = curl * 1.5f; // squat bob
+        lean = 0.0f;
+        break;
+    }
+    case MUSE_MODE_WALK: {
+        breathe_rate = 2.0f;
+        float walk_cycle = t * 1.8f;
+        float walk_dir = cosf(walk_cycle);
+        bob = fabsf(sinf(t * 9.0f)) * 1.2f;
+        lean = (walk_dir > 0 ? 1.6f : -1.6f);
+        break;
+    }
     default:
         bob = sinf(t * 1.8f) * 1.0f;
         break;
@@ -1092,7 +1257,8 @@ void muse_pixel_render(const muse_pose_t *p)
     avatar_t j;
     j.a = 16.0f * (1 + breathe) * (2.0f - squash) + level * 0.8f;
     j.b = 23.0f * (1 - breathe) * squash;
-    j.cx = 32.0f + lean;
+    float walk_offset = (mode == MUSE_MODE_WALK) ? sinf(t * 1.8f) * 11.0f : 0.0f;
+    j.cx = 32.0f + lean + walk_offset;
     j.cy = 56.5f - j.b + bob * 0.5f - hop;   /* feet stay near the ground */
     j.fa = j.a * 0.66f;
     j.fb = 7.4f * squash;
@@ -1118,9 +1284,11 @@ void muse_pixel_render(const muse_pose_t *p)
     /* ---- limbs ---- */
     float base = j.cy + j.b;
     limb_t feet[2];
-    float step = mode == MUSE_MODE_SPEAKING ? sinf(t * 5.0f) * 0.6f : 0.0f;
-    feet[0] = (limb_t){ j.cx - 7.0f, base - 0.5f + (happy > 0 ? hop * 0.3f : step), -0.15f };
-    feet[1] = (limb_t){ j.cx + 7.0f, base - 0.5f + (happy > 0 ? hop * 0.3f : -step), 0.15f };
+    float step = mode == MUSE_MODE_SPEAKING ? sinf(t * 5.0f) * 0.6f :
+                 mode == MUSE_MODE_WALK ? sinf(t * 9.0f) * 1.4f : 0.0f;
+    float squat = (mode == MUSE_MODE_WORKOUT) ? (0.5f + 0.5f * sinf(t * 5.0f)) * 0.8f : 0.0f;
+    feet[0] = (limb_t){ j.cx - 7.5f - squat, base - 0.5f + (happy > 0 ? hop * 0.3f : step), -0.15f };
+    feet[1] = (limb_t){ j.cx + 7.5f + squat, base - 0.5f + (happy > 0 ? hop * 0.3f : -step),  0.15f };
 
     limb_t arms[2];
     float adx = j.a + 0.3f;
@@ -1154,10 +1322,20 @@ void muse_pixel_render(const muse_pose_t *p)
         break;
     }
     case MUSE_MODE_EATING: {
-        /* Both paws holding boba cup to mouth */
         float sip = sinf(t * 4.0f) * 0.4f;
         arms[0] = (limb_t){ j.cx - 4.5f, j.fy + j.fb + 2.0f + sip, -0.6f };
         arms[1] = (limb_t){ j.cx + 4.5f, j.fy + j.fb + 2.0f + sip, 0.6f };
+        break;
+    }
+    case MUSE_MODE_WORKOUT: {
+        arms[0] = (limb_t){ -50.0f, -50.0f, 0.0f };
+        arms[1] = (limb_t){ -50.0f, -50.0f, 0.0f };
+        break;
+    }
+    case MUSE_MODE_WALK: {
+        float arm_swing = sinf(t * 9.0f) * 0.9f;
+        arms[0] = (limb_t){ j.cx - adx, ay, -0.3f + arm_swing };
+        arms[1] = (limb_t){ j.cx + adx, ay,  0.3f - arm_swing };
         break;
     }
         break;
@@ -1236,10 +1414,20 @@ void muse_pixel_render(const muse_pose_t *p)
         mouth = MOUTH_HMM;
         break;
     case MUSE_MODE_EATING:
-        /* Happy chewing eyes, mouth munching */
         style = EYES_HAPPY;
         mouth = MOUTH_O;
         break;
+    case MUSE_MODE_WORKOUT: {
+        float curl = 0.5f + 0.5f * sinf(t * 5.0f);
+        style = (curl > 0.6f) ? EYES_HAPPY : EYES_NORMAL;
+        mouth = (curl > 0.4f) ? MOUTH_GRIN : MOUTH_TALK;
+        break;
+    }
+    case MUSE_MODE_WALK: {
+        style = EYES_WIDE;
+        mouth = MOUTH_SMILE;
+        break;
+    }
     default:
         break;
     }
@@ -1296,8 +1484,14 @@ void muse_pixel_render(const muse_pose_t *p)
     }
     if (mode == MUSE_MODE_EATING) {
         draw_boba_snack(j.cx, j.fy + j.fb - 1.0f, t);
-        /* floating musical/yum notes */
         draw_hearts(j.cx, top + 2, t, 0.6f);
+    }
+    if (mode == MUSE_MODE_WORKOUT) {
+        draw_barbell_workout(&j, t, top, ay);
+    }
+    if (mode == MUSE_MODE_WALK) {
+        float walk_dir = cosf(t * 1.8f);
+        draw_walk_effects(j.cx, j.fy, t, walk_dir);
     }
     if (happy > 0) {
         draw_hearts(j.cx, top + 1, t, happy);

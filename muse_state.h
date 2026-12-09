@@ -37,6 +37,8 @@ typedef enum {
     MUSE_MODE_BORED,     /* bored / sad slump with sigh */
     MUSE_MODE_LAPTOP,    /* typing on cyber laptop with glowing screen */
     MUSE_MODE_EATING,    /* snacking / sipping boba with happy cheeks */
+    MUSE_MODE_WORKOUT,   /* weightlifting & gym workout with barbell */
+    MUSE_MODE_WALK,      /* walking & pacing */
     MUSE_MODE_COUNT,
 } muse_mode_t;
 

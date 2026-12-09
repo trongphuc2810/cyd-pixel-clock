@@ -1,9 +1,8 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
-#include <WiFiClientSecure.h>
-#include <HTTPClient.h>
-#include <Update.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
 #include <ArduinoJson.h>
 #include <TFT_eSPI.h>
 #include <SPI.h>
@@ -19,21 +18,24 @@ TFT_eSPI tft = TFT_eSPI();
 SPIClass touchSPI(HSPI);
 XPT2046_Touchscreen ts(TOUCH_CS, TOUCH_IRQ);
 Preferences prefs;
+WebServer server(80);
 
 // ── Application State ───────────────────────────────────────────────────────
-muse_mode_t currentMode = MUSE_MODE_IDLE;
-muse_mode_t baseMode = MUSE_MODE_IDLE; // User selected: IDLE or LAPTOP (Phone)
-bool isHappyReaction = false;
+volatile muse_mode_t currentMode = MUSE_MODE_IDLE;
+volatile muse_mode_t baseMode = MUSE_MODE_IDLE; // User selected: IDLE
+volatile bool isHappyReaction = false;
 bool cfgInvert = true; // FIX: CYD ST7789 panel requires inverted display colors
 int currentBrightness = 60; // 3..90 %
 int ldrFiltered = -1;
+int lastAppliedLdr = -1;          // last LDR value that actually changed PWM
 unsigned long lastBrightnessTick = 0;
-unsigned long reactionStartTime = 0;
-unsigned long modeStartTime = 0;
+volatile unsigned long reactionStartTime = 0;
+volatile unsigned long modeStartTime = 0;
 unsigned long lastTouchTime = 0;
 unsigned long lastFrameTime = 0;
 unsigned long lastClockUpdate = 0;
-unsigned long lastOTACheck = 0;
+volatile unsigned long lastHermesHeartbeat = 0;
+volatile bool hermesConnected = false;
 
 int lastSec = -1;
 int lastMin = -1;
@@ -42,21 +44,40 @@ int lastMday = -1;
 
 #define AVATAR_SIZE 120
 #define AVATAR_X 5
-#define AVATAR_Y 40
+#define AVATAR_Y 60
+
+bool manualBrightness = false;
+volatile unsigned long lastActivityTime = 0;
 
 // Days of week in English abbreviation
 const char *DAYS_OF_WEEK[] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
+
+// ── Weather Data ────────────────────────────────────────────────────────────
+struct WeatherData {
+    int todayTemp;
+    int todayRain;
+    int todayIcon; // 0: SUN, 1: CLOUD, 2: RAIN, 3: STORM
+    int tomTemp;
+    int tomRain;
+    int tomIcon;
+    bool valid;
+};
+WeatherData weatherData = { 0, 0, 0, 0, 0, 0, false };
 
 // ── Forward Declarations ────────────────────────────────────────────────────
 void switchMode(muse_mode_t mode);
 void drawStaticUI();
 void updateClockDisplay();
-void drawActionButtons();
 void drawWiFiStatus(bool connected);
-void drawOTAButton();
-void checkGitHubOTA(bool manual);
+void drawBottomStatus();
+void drawWeather();
+void drawWeatherIcon(int type, int x, int y);
+void drawSegClock(const char *hm, bool fullClear);
+void drawSignalBars(int x, int y, bool on);
 void renderMuseFrame();
+void drawHermesSheen(int beam_col);
 void showAPSetupScreen();
+void setupRestApi();
 void setBrightness(int pct);
 void autoBrightnessTick();
 
@@ -79,13 +100,20 @@ void setup() {
     tft.setRotation(1); // 320x240 landscape
     tft.setSwapBytes(true); // FIX: Crucial for pushImage 16-bit byte order on ESP32
 
-    // Load inversion preference (Default TRUE for CYD ST7789)
+        // Load inversion preference (Default TRUE for CYD ST7789)
     prefs.begin("cyd_clock", false);
     cfgInvert = prefs.getBool("invert", true);
     tft.invertDisplay(cfgInvert);
 
     bool cfgBgr = prefs.getBool("bgr", true);
     muse_pixel_set_bgr(cfgBgr);
+
+    // Load cached weather from NVS Flash so screen has weather immediately on boot
+    if (prefs.isKey("weather")) {
+        if (prefs.getBytes("weather", &weatherData, sizeof(weatherData)) == sizeof(weatherData)) {
+            Serial.println("[WEATHER] Cached weather loaded from Flash");
+        }
+    }
 
     tft.fillScreen(COLOR_BG);
 
@@ -131,18 +159,23 @@ void setup() {
     }
 
     // 5. Clear Screen & Draw Initial Layout
+    lastActivityTime = millis();
     tft.fillScreen(COLOR_BG);
     drawStaticUI();
     drawWiFiStatus(wifiConnected);
 
-    // 6. Time Synchronization via NTP
+    // 6. Time Synchronization & REST Server
     if (wifiConnected) {
         configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET, NTP_SERVER_1, NTP_SERVER_2);
         Serial.println("[NTP] Time configured via NTP");
 
-        // Initial check for GitHub OTA update (silent)
-        checkGitHubOTA(false);
-        lastOTACheck = millis();
+        // Start mDNS and REST API Server
+        if (MDNS.begin("cyd-muse")) {
+            Serial.println("[mDNS] Responder started at http://cyd-muse.local");
+        }
+        setupRestApi();
+        server.begin();
+        Serial.println("[HTTP] REST API Server started on port 80");
     }
 
     lastTouchTime = millis();
@@ -155,6 +188,14 @@ void setup() {
 void loop() {
     unsigned long now = millis();
 
+    // 0. Handle WebServer Clients
+    // NOTE: handleClient() can run API handlers which update lastActivityTime /
+    // currentMode to a NEWER millis() than `now`. Re-read the clock afterwards,
+    // otherwise (now - lastActivityTime) underflows as unsigned and the idle
+    // logic instantly forces SLEEP right after every API call.
+    server.handleClient();
+    now = millis();
+
     // 1. Touch Handling
     if (ts.touched()) {
         TS_Point p = ts.getPoint();
@@ -163,82 +204,75 @@ void loop() {
         tx = constrain(tx, 0, 319);
         ty = constrain(ty, 0, 239);
 
-        lastTouchTime = now;
-
-        // Special: Tap MUSE logo at top-left (tx < 60 && ty < 24) to toggle display color inversion
-        if (tx < 60 && ty < 24) {
-            cfgInvert = !cfgInvert;
-            tft.invertDisplay(cfgInvert);
-            prefs.putBool("invert", cfgInvert);
-            Serial.printf("[DISPLAY] Inversion toggled: %d\n", cfgInvert);
-            delay(300);
-            return;
-        }
-
-        // Special: Tap state badge (tx >= 60 && tx < 130 && ty < 24) to toggle RGB/BGR color order
-        if (tx >= 60 && tx < 130 && ty < 24) {
-            bool bgr = !muse_pixel_get_bgr();
-            muse_pixel_set_bgr(bgr);
-            prefs.putBool("bgr", bgr);
-            Serial.printf("[DISPLAY] BGR toggled: %d\n", bgr);
-            delay(300);
-            return;
-        }
-
-        // Special: Tap [OTA UPDATE] button at bottom-right (tx >= 220 && ty >= 204)
-        if (tx >= 220 && ty >= 204) {
-            drawOTAButton();
-            checkGitHubOTA(true); // Manual check with visual feedback
-            drawStaticUI();
-            drawWiFiStatus(WiFi.status() == WL_CONNECTED);
-            lastSec = -1; lastMin = -1; lastHour = -1; lastMday = -1;
-            return;
-        }
-
-        // If Muse was sleeping or bored, wake up immediately
-        if (currentMode == MUSE_MODE_SLEEPING || currentMode == MUSE_MODE_BORED) {
-            switchMode(baseMode);
+        // Filter false touches (require reasonable coordinate range)
+        if (p.x < 100 && p.y < 100) {
+            // Noise / floating pin ignore
         } else {
-            // Check tap on left pane (companion area)
-            if (tx < 132) {
-                if (ty >= 204) {
-                    // Action button area
-                    if (tx < 66) {
-                        // [♥ PET] Button
-                        baseMode = MUSE_MODE_IDLE;
-                        isHappyReaction = false;
-                        switchMode(MUSE_MODE_IDLE);
-                        drawActionButtons();
-                    } else {
-                        // [📱 PHONE] Button
-                        baseMode = MUSE_MODE_LAPTOP;
-                        isHappyReaction = false;
-                        switchMode(MUSE_MODE_LAPTOP);
-                        drawActionButtons();
-                    }
-                } else if (ty >= AVATAR_Y && ty < AVATAR_Y + AVATAR_SIZE) {
-                    // Tapped the avatar directly: trigger HAPPY reaction or LISTEN
+            lastTouchTime = now;
+            lastActivityTime = now;
+
+            // Special: Tap MUSE logo at top-left (tx < 60 && ty < 24) to toggle display color inversion
+            if (tx < 60 && ty < 24) {
+                cfgInvert = !cfgInvert;
+                tft.invertDisplay(cfgInvert);
+                prefs.putBool("invert", cfgInvert);
+                Serial.printf("[DISPLAY] Inversion toggled: %d\n", cfgInvert);
+                delay(300);
+                return;
+            }
+
+            // Special: Tap avatar to trigger reaction or wake up
+            if (currentMode == MUSE_MODE_SLEEPING || currentMode == MUSE_MODE_BORED) {
+                isHappyReaction = false;
+                switchMode(baseMode == MUSE_MODE_SLEEPING || baseMode == MUSE_MODE_BORED ? MUSE_MODE_IDLE : baseMode);
+            } else {
+                if (tx < 132 && ty >= AVATAR_Y && ty < AVATAR_Y + AVATAR_SIZE) {
                     isHappyReaction = true;
                     reactionStartTime = now;
                     switchMode(MUSE_MODE_LISTENING);
                 }
             }
+            delay(120); // Debounce
         }
-        delay(120); // Debounce
     }
 
-    // 2. Idle State Logic
-    unsigned long idleSec = (now - lastTouchTime) / 1000;
-    if (baseMode != MUSE_MODE_LAPTOP) { // If not explicitly set to PHONE mode
-        if (isHappyReaction && (now - reactionStartTime) > 3500) {
-            // Revert from reaction back to base mode after 3.5s
-            isHappyReaction = false;
-            switchMode(baseMode);
-        } else if (!isHappyReaction) {
-            if (idleSec >= 180 && currentMode != MUSE_MODE_SLEEPING) {
-                switchMode(MUSE_MODE_SLEEPING);
-            } else if (idleSec >= 60 && idleSec < 180 && currentMode != MUSE_MODE_BORED && currentMode != MUSE_MODE_SLEEPING) {
+    // 2. Idle State Logic — ONLY counts when there is no interaction at all.
+    //    While Hermes drives an emotion (THINKING/LAPTOP/LISTEN/...) the idle
+    //    timer must never override it; it only applies from a neutral IDLE.
+    //    5 min (300s) idle -> BORED, 10 min (600s) idle -> SLEEP.
+    //    Math is monotonic-safe: (millis() - lastActivityTime) can underflow as
+    //    unsigned right after an API call updates lastActivityTime to a newer
+    //    tick than `now` captured earlier in the loop.
+    unsigned long idleMs = (millis() >= lastActivityTime) ? (millis() - lastActivityTime) : 0UL;
+    unsigned long idleSec = idleMs / 1000UL;
+
+    if (isHappyReaction && (millis() - reactionStartTime) > 3500) {
+        // Reaction finished: return to the Hermes-driven base, but never back
+        // into a dormant state.
+        isHappyReaction = false;
+        if (baseMode == MUSE_MODE_SLEEPING || baseMode == MUSE_MODE_BORED) baseMode = MUSE_MODE_IDLE;
+        switchMode(baseMode);
+    } else if (!isHappyReaction &&
+               (currentMode == MUSE_MODE_IDLE || currentMode == MUSE_MODE_BORED)) {
+        // NOTE: BORED must be included. The idle ladder has two rungs — if the
+        // guard only allowed IDLE, the moment the pet reached BORED at 300s the
+        // condition became false (currentMode == 8) and SLEEP at 600s could
+        // NEVER fire. Observed on hardware: stuck in BORED from 306s to 720s.
+        // Hermes-driven modes (THINKING/LAPTOP/LISTEN) are still excluded, so
+        // the user's rule "only count idle when nothing is happening" holds.
+        if (idleSec >= 600) {
+            baseMode = MUSE_MODE_SLEEPING;
+            switchMode(MUSE_MODE_SLEEPING);
+        } else if (idleSec >= 300) {
+            if (currentMode != MUSE_MODE_BORED) {   // don't restart the same mode
+                baseMode = MUSE_MODE_BORED;
                 switchMode(MUSE_MODE_BORED);
+            }
+        } else {
+            // Activity resumed (e.g. Hermes posted IDLE): climb back up
+            if (currentMode != MUSE_MODE_IDLE) {
+                baseMode = MUSE_MODE_IDLE;
+                switchMode(MUSE_MODE_IDLE);
             }
         }
     }
@@ -247,98 +281,345 @@ void loop() {
     if (now - lastFrameTime >= 40) {
         lastFrameTime = now;
         renderMuseFrame();
+
+        // Animate Metallic Light Sheen across "HERMES"
+        static int sheenStep = 0;
+        sheenStep = (sheenStep + 1) % 65; // 38 frames sweep (~1.5s) + 27 frames rest (~1.1s)
+        int beam = (sheenStep < 38) ? sheenStep : -1;
+        if (sheenStep <= 38) {
+            drawHermesSheen(beam);
+        }
     }
 
-    // 4. Update Clock & Date (every 1s)
+    // 4. Update Clock & Date (every 500ms)
     if (now - lastClockUpdate >= 500) {
         lastClockUpdate = now;
         updateClockDisplay();
+
+        // Check Hermes heartbeat timeout (15 seconds)
+        if (hermesConnected && (now - lastHermesHeartbeat > 15000)) {
+            hermesConnected = false;
+            switchMode(MUSE_MODE_IDLE);
+            drawBottomStatus();
+        }
     }
 
-    // 5. Ambient Light Auto-Brightness Adjustment (every 250ms)
+    // 5. Ambient Light Auto-Brightness Adjustment (every 200ms)
     autoBrightnessTick();
-
-    // 6. Periodic GitHub OTA Check (every 24 hours, silent)
-    if (WiFi.status() == WL_CONNECTED && (now - lastOTACheck >= 86400000UL)) {
-        lastOTACheck = now;
-        checkGitHubOTA(false);
-    }
 }
 
 // ============================================================================
 // UI Rendering Functions
 // ============================================================================
 
+// ── 7-segment clock (font #1 thick) — drawn with fillRect, zero font/flash cost
+// Segments:  a=top b=top-right c=bottom-right d=bottom e=bottom-left f=top-left g=middle
+#define SEG_H      56          // total digit height
+#define SEG_W      28          // digit width
+#define SEG_T      6           // stroke thickness
+#define SEG_GAP    7           // gap between characters
+#define SEG_CLOCK_X 166        // left edge; clock block is 146px wide, right edge at 311
+#define SEG_CLOCK_Y 46
+
+static void segDigit(char c, int x, int y, uint16_t col) {
+    // bit order: a b c d e f g
+    uint8_t mask = 0;
+    switch (c) {
+        case '0': mask = 0b1111110; break;
+        case '1': mask = 0b0110000; break;
+        case '2': mask = 0b1101101; break;
+        case '3': mask = 0b1111001; break;
+        case '4': mask = 0b0110011; break;
+        case '5': mask = 0b1011011; break;
+        case '6': mask = 0b1011111; break;
+        case '7': mask = 0b1110000; break;
+        case '8': mask = 0b1111111; break;
+        case '9': mask = 0b1111011; break;
+        default:  return;
+    }
+    const int half = SEG_H / 2;
+    // bit order in every mask above: a=bit6 b=bit5 c=bit4 d=bit3 e=bit2 f=bit1 g=bit0
+    if (mask & 0b1000000) tft.fillRect(x + SEG_T, y, SEG_W - 2 * SEG_T, SEG_T, col);              // a
+    if (mask & 0b0100000) tft.fillRect(x + SEG_W - SEG_T, y + SEG_T, SEG_T, half - SEG_T, col);   // b
+    if (mask & 0b0010000) tft.fillRect(x + SEG_W - SEG_T, y + half, SEG_T, half - SEG_T, col);    // c
+    if (mask & 0b0001000) tft.fillRect(x + SEG_T, y + SEG_H - SEG_T, SEG_W - 2 * SEG_T, SEG_T, col); // d
+    if (mask & 0b0000100) tft.fillRect(x, y + half, SEG_T, half - SEG_T, col);                    // e
+    if (mask & 0b0000010) tft.fillRect(x, y + SEG_T, SEG_T, half - SEG_T, col);                   // f
+    if (mask & 0b0000001) tft.fillRect(x + SEG_T, y + half - SEG_T / 2, SEG_W - 2 * SEG_T, SEG_T, col); // g
+}
+
+void drawSegClock(const char *hm, bool fullClear) {
+    if (fullClear) tft.fillRect(SEG_CLOCK_X, SEG_CLOCK_Y, 320 - SEG_CLOCK_X, SEG_H + 2, COLOR_BG);
+
+    uint16_t col = COLOR_WHITE;
+    int x = SEG_CLOCK_X;
+    int y = SEG_CLOCK_Y;
+    for (int i = 0; hm[i] != '\0'; i++) {
+        if (hm[i] == ':') {
+            // two square dots, vertically centred like a real 7-seg display
+            tft.fillRect(x, y + 18, SEG_T, SEG_T, col);
+            tft.fillRect(x, y + 34, SEG_T, SEG_T, col);
+            x += SEG_T + SEG_GAP;
+        } else {
+            // wipe the cell first so changing digits leave no residue
+            tft.fillRect(x, y, SEG_W, SEG_H, COLOR_BG);
+            segDigit(hm[i], x, y, col);
+            x += SEG_W + SEG_GAP;
+        }
+    }
+}
+
+// ── WiFi signal bars: 4 bars, 3px wide, 2px gap, heights 4/7/10/13 ─────────
+#define WIFI_BARS_W   18
+#define WIFI_BARS_H   13
+static const uint8_t WIFI_BAR_H[4] = { 4, 7, 10, 13 };
+
+void drawSignalBars(int x, int y, bool on) {
+    uint16_t col = on ? COLOR_WHITE : COLOR_GRAY_DARK;
+    for (int i = 0; i < 4; i++) {
+        int bh = WIFI_BAR_H[i];
+        int bx = x + i * 5;                       // 3px bar + 2px gap
+        tft.fillRect(bx, y + (WIFI_BARS_H - bh), 3, bh, col);
+    }
+}
+
 void switchMode(muse_mode_t mode) {
     currentMode = mode;
     modeStartTime = millis();
+}
 
-    // Update status badge in left pane header
-    tft.fillRect(60, 6, 68, 14, COLOR_BG);
+// 5x7 font bitmaps for "HERMES" to render metallic light sheen sweep
+static const uint8_t FONT5x7_H[5] = { 0x7F, 0x08, 0x08, 0x08, 0x7F };
+static const uint8_t FONT5x7_E[5] = { 0x7F, 0x49, 0x49, 0x49, 0x41 };
+static const uint8_t FONT5x7_R[5] = { 0x7F, 0x09, 0x19, 0x29, 0x46 };
+static const uint8_t FONT5x7_M[5] = { 0x7F, 0x02, 0x0C, 0x02, 0x7F };
+static const uint8_t FONT5x7_S[5] = { 0x46, 0x49, 0x49, 0x49, 0x31 };
+
+static const uint8_t* const HERMES_CHARS[6] = {
+    FONT5x7_H, FONT5x7_E, FONT5x7_R, FONT5x7_M, FONT5x7_E, FONT5x7_S
+};
+
+void drawHermesSheen(int beam_col) {
+    // beam_col: 0..36 (horizontal column across HERMES), or -1 for resting state
+    const int start_x = 7 + 7 * 6; // 49
+    const int start_y = 12;
+
+    for (int ci = 0; ci < 6; ci++) {
+        const uint8_t *cols = HERMES_CHARS[ci];
+        int char_x = start_x + ci * 6;
+        for (int cx = 0; cx < 5; cx++) {
+            int px_x = char_x + cx;
+            uint16_t col;
+            if (beam_col >= 0) {
+                int dist = abs(px_x - (start_x + beam_col));
+                if (dist <= 1) col = COLOR_GOLD_PEAK;
+                else if (dist <= 3) col = COLOR_GOLD_SHINE;
+                else if (dist <= 5) col = COLOR_GOLD_WARM;
+                else col = COLOR_GOLD_BASE;
+            } else {
+                col = COLOR_GOLD_BASE;
+            }
+
+            uint8_t b = cols[cx];
+            for (int cy = 0; cy < 7; cy++) {
+                if ((b >> cy) & 1) {
+                    tft.drawPixel(px_x, start_y + cy, col);
+                }
+            }
+        }
+    }
+}
+
+// ── Weather Retro Pixel Icons ───────────────────────────────────────────────
+static const uint16_t ICON_SUN_DATA[7] = {
+    0b001010100,
+    0b010101010,
+    0b111010111,
+    0b011111110,
+    0b111010111,
+    0b010101010,
+    0b001010100
+};
+
+static const uint16_t ICON_RAIN_DATA[8] = {
+    0b001111000,
+    0b011111110,
+    0b111111111,
+    0b111111111,
+    0b011111110,
+    0b000000000,
+    0b010010010,
+    0b001001001
+};
+
+static const uint16_t ICON_CLOUD_DATA[7] = {
+    0b000111000,
+    0b001111100,
+    0b011111110,
+    0b111111111,
+    0b111111111,
+    0b011111110,
+    0b000000000
+};
+
+static const uint16_t ICON_STORM_DATA[8] = {
+    0b011111100,
+    0b111111110,
+    0b011111100,
+    0b000110000,
+    0b001100000,
+    0b000111000,
+    0b000011000,
+    0b000001000
+};
+
+void drawWeatherIcon(int type, int x, int y) {
+    const uint16_t *data = NULL;
+    int rows = 7;
+    uint16_t color = COLOR_WHITE;
+    if (type == 0) {
+        data = ICON_SUN_DATA;
+        color = COLOR_GOLD_WARM;
+        rows = 7;
+    } else if (type == 1) {
+        data = ICON_CLOUD_DATA;
+        color = COLOR_GRAY_LIGHT;
+        rows = 7;
+    } else if (type == 2) {
+        data = ICON_RAIN_DATA;
+        color = 0x5DFB; // Vibrant cyan
+        rows = 8;
+    } else if (type == 3) {
+        data = ICON_STORM_DATA;
+        color = COLOR_GOLD_WARM;
+        rows = 8;
+    } else {
+        return;
+    }
+
+    for (int r = 0; r < rows; r++) {
+        uint16_t rowBits = data[r];
+        for (int c = 0; c < 9; c++) {
+            if ((rowBits >> (8 - c)) & 1) {
+                uint16_t pcol = color;
+                if (type == 2) {
+                    pcol = (r < 5) ? COLOR_GRAY_LIGHT : 0x5DFB;
+                }
+                tft.drawPixel(x + c, y + r, pcol);
+            }
+        }
+    }
+}
+
+void drawWeather() {
+    // Clear weather area below Date (x: 130..314, y: 178..205)
+    tft.fillRect(130, 178, 185, 27, COLOR_BG);
+    if (!weatherData.valid) return;
+
+    tft.setTextDatum(TL_DATUM);
+
+    // Format strings
+    char tTempStr[8], tRainStr[8], mTempStr[8], mRainStr[8];
+    snprintf(tTempStr, sizeof(tTempStr), "%d", weatherData.todayTemp);
+    snprintf(tRainStr, sizeof(tRainStr), "%d%%", weatherData.todayRain);
+    snprintf(mTempStr, sizeof(mTempStr), "%d", weatherData.tomTemp);
+    snprintf(mRainStr, sizeof(mRainStr), "%d%%", weatherData.tomRain);
+
+    // Dynamic width calculation (Font 1 glyph is 6px wide with spacing)
+    int w_t_temp = strlen(tTempStr) * 6 + 8; // digits + degree box + C
+    int w_t_rain = strlen(tRainStr) * 6;
+    int w_today = 9 + 4 + w_t_temp + 4 + w_t_rain; // icon(9) + gap(4) + temp + gap(4) + rain
+
+    int w_m_temp = strlen(mTempStr) * 6 + 8;
+    int w_m_rain = strlen(mRainStr) * 6;
+    int w_tom = 18 + 4 + 9 + 4 + w_m_temp + 4 + w_m_rain; // "TOM"(18) + gap(4) + icon(9) + gap(4) + temp + gap(4) + rain
+
+    int w_sep = 6 + 1 + 6; // separator gap(6) + line(1) + gap(6) = 13px
+    int total_width = w_today + w_sep + w_tom;
+
+    // Right-align flush to edge X = 311 (matching clock, badge, and date above)
+    int start_x = 311 - total_width;
+    if (start_x < 132) start_x = 132; // Safety buffer: never touch avatar aura
+
+    int y = 186; // Centered vertically in 176..205 band (9px above to date, 10px below to divider)
+
+    // 1. Draw Today Weather
+    int cur_x = start_x;
+    drawWeatherIcon(weatherData.todayIcon, cur_x, y);
+    cur_x += 9 + 4;
+
+    tft.setTextColor(COLOR_WHITE, COLOR_BG);
+    tft.drawString(tTempStr, cur_x, y, 1);
+    cur_x += strlen(tTempStr) * 6;
+    tft.drawRect(cur_x + 1, y - 1, 2, 2, COLOR_WHITE); // Crisp degree symbol
+    tft.drawString("C", cur_x + 4, y, 1);
+    cur_x += 4 + 6 + 4;
+
     tft.setTextColor(COLOR_GRAY_MID, COLOR_BG);
-    tft.setTextDatum(TR_DATUM);
+    tft.drawString(tRainStr, cur_x, y, 1);
+    cur_x += w_t_rain + 6;
 
-    const char *stateStr = "IDLE";
-    if (isHappyReaction || mode == MUSE_MODE_LISTENING) stateStr = "LISTEN";
-    else if (mode == MUSE_MODE_LAPTOP) stateStr = "PHONE";
-    else if (mode == MUSE_MODE_BORED) stateStr = "BORED";
-    else if (mode == MUSE_MODE_SLEEPING) stateStr = "SLEEP";
+    // 2. Draw Subtle Separator
+    tft.drawFastVLine(cur_x, y - 1, 11, COLOR_DIVIDER);
+    cur_x += 1 + 6;
 
-    tft.drawString(stateStr, 126, 6, 1);
+    // 3. Draw Tomorrow Weather
+    tft.setTextColor(0x5DFB, COLOR_BG); // Light cyan
+    tft.drawString("TOM", cur_x, y, 1);
+    cur_x += 18 + 4;
+
+    drawWeatherIcon(weatherData.tomIcon, cur_x, y);
+    cur_x += 9 + 4;
+
+    tft.setTextColor(COLOR_WHITE, COLOR_BG);
+    tft.drawString(mTempStr, cur_x, y, 1);
+    cur_x += strlen(mTempStr) * 6;
+    tft.drawRect(cur_x + 1, y - 1, 2, 2, COLOR_WHITE);
+    tft.drawString("C", cur_x + 4, y, 1);
+    cur_x += 4 + 6 + 4;
+
+    tft.setTextColor(0x5DFB, COLOR_BG); // Cyan for rain %
+    tft.drawString(mRainStr, cur_x, y, 1);
 }
 
 void drawStaticUI() {
-    // 1. Vertical dashed divider
-    for (int y = 0; y < 240; y += 4) {
-        tft.drawPixel(131, y, COLOR_DIVIDER);
-        tft.drawPixel(131, y + 1, COLOR_DIVIDER);
-    }
-
-    // 2. Left Header
+    // 1. Header — "MUSE X " (white) + "HERMES" (gold sheen)
     tft.setTextDatum(TL_DATUM);
     tft.setTextColor(COLOR_WHITE, COLOR_BG);
-    tft.drawString("MUSE", 8, 6, 2);
+    tft.drawString("MUSE X ", 7, 12, 1);
+    drawHermesSheen(-1);
 
-    // 3. Left Action buttons
-    drawActionButtons();
+    // 3. Full-width horizontal dividers (mockup: both span x=4..315)
+    tft.drawFastHLine(4, 32, 312, COLOR_DIVIDER);
+    tft.drawFastHLine(4, 206, 312, COLOR_DIVIDER);
 
-    // 4. Right Top Status divider
-    tft.drawFastHLine(140, 22, 172, COLOR_DIVIDER);
-
-    // 5. Right Bottom divider & hints
-    tft.drawFastHLine(140, 214, 172, COLOR_DIVIDER);
-    tft.setTextDatum(BL_DATUM);
-    tft.setTextColor(COLOR_GRAY_MID, COLOR_BG);
-    tft.drawString("TAP TO REACT", 140, 234, 1);
-
-    // 6. Right Bottom [OTA UPDATE] Button
-    drawOTAButton();
+    drawBottomStatus();
+    drawWeather();
 }
 
-void drawActionButtons() {
-    // [♥ PET] Button at (6, 208, 58, 22)
-    bool petActive = (baseMode == MUSE_MODE_IDLE);
-    tft.fillRoundRect(6, 208, 58, 22, 3, petActive ? COLOR_WHITE : COLOR_GRAY_DARK);
-    tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(petActive ? COLOR_BG : COLOR_GRAY_LIGHT, petActive ? COLOR_WHITE : COLOR_GRAY_DARK);
-    tft.drawString("PET", 35, 219, 1);
+void drawBottomStatus() {
+    // Approved layout: status text in the LEFT column (x 7..74, y 218..226),
+    // signal bars in the RIGHT column (x 294..311, y 213..225).
+    tft.fillRect(4, 208, 128, 28, COLOR_BG);   // left column
+    tft.fillRect(288, 208, 30, 28, COLOR_BG);  // right column, bars only
 
-    // [📱 PHONE] Button at (68, 208, 58, 22)
-    bool phoneActive = (baseMode == MUSE_MODE_LAPTOP);
-    tft.fillRoundRect(68, 208, 58, 22, 3, phoneActive ? COLOR_WHITE : COLOR_GRAY_DARK);
-    tft.setTextColor(phoneActive ? COLOR_BG : COLOR_GRAY_LIGHT, phoneActive ? COLOR_WHITE : COLOR_GRAY_DARK);
-    tft.drawString("PHONE", 97, 219, 1);
-}
+    tft.setTextDatum(ML_DATUM);
+    if (hermesConnected) {
+        tft.fillCircle(10, 222, 2, COLOR_GREEN); // Vivid Emerald Green
+        tft.setTextColor(COLOR_WHITE, COLOR_BG);
+        tft.drawString("LINKED", 17, 222, 1);
+    } else {
+        tft.fillCircle(10, 222, 2, COLOR_GRAY_MID);
+        tft.setTextColor(COLOR_GRAY_MID, COLOR_BG);
+        tft.drawString("OFFLINE", 17, 222, 1);
+    }
 
-void drawOTAButton() {
-    tft.fillRoundRect(236, 217, 76, 20, 2, COLOR_GRAY_DARK);
-    tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(COLOR_WHITE, COLOR_GRAY_DARK);
-    tft.drawString("OTA UPDATE", 274, 227, 1);
+    drawSignalBars(312 - WIFI_BARS_W, 225 - WIFI_BARS_H, hermesConnected);
 }
 
 void drawWiFiStatus(bool connected) {
-    tft.fillRect(140, 4, 172, 16, COLOR_BG);
+    // Top-right: SSID text only. The signal-bars icon lives in the footer.
+    tft.fillRect(140, 4, 172, 24, COLOR_BG);
 
     tft.setTextDatum(TL_DATUM);
     tft.setTextColor(connected ? COLOR_WHITE : COLOR_GRAY_MID, COLOR_BG);
@@ -346,21 +627,16 @@ void drawWiFiStatus(bool connected) {
     if (connected) {
         String ssid = WiFi.SSID();
         if (ssid.length() > 14) ssid = ssid.substring(0, 11) + "...";
-        tft.drawString(ssid, 155, 6, 1);
-
-        // Signal bars
-        tft.fillRect(142, 15, 2, 3, COLOR_WHITE);
-        tft.fillRect(145, 13, 2, 5, COLOR_WHITE);
-        tft.fillRect(148, 10, 2, 8, COLOR_WHITE);
+        tft.drawString(ssid, 146, 8, 1);
 
         tft.setTextDatum(TR_DATUM);
         tft.setTextColor(COLOR_GRAY_MID, COLOR_BG);
-        tft.drawString("CONNECTED", 312, 6, 1);
+        tft.drawString("CONNECTED", 312, 8, 1);
     } else {
-        tft.drawString("OFFLINE", 142, 6, 1);
+        tft.drawString("OFFLINE", 146, 8, 1);
         tft.setTextDatum(TR_DATUM);
         tft.setTextColor(COLOR_GRAY_DARK, COLOR_BG);
-        tft.drawString("NO WIFI", 312, 6, 1);
+        tft.drawString("NO WIFI", 312, 8, 1);
     }
 }
 
@@ -376,54 +652,51 @@ void updateClockDisplay() {
         return;
     }
 
-    // 1. Update Hours & Minutes (Font 6: 48px)
+    // 1. Update Hours & Minutes with the 7-segment renderer
     if (timeinfo.tm_min != lastMin || timeinfo.tm_hour != lastHour) {
         lastMin = timeinfo.tm_min;
         lastHour = timeinfo.tm_hour;
 
         char hmStr[16];
         snprintf(hmStr, sizeof(hmStr), "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
-
-        tft.fillRect(140, 52, 128, 54, COLOR_BG);
-        tft.setTextColor(COLOR_WHITE, COLOR_BG);
-        tft.setTextDatum(TL_DATUM);
-        tft.drawString(hmStr, 142, 54, 6);
+        drawSegClock(hmStr, true);
     }
 
-    // 2. Update Seconds (Font 4: 26px)
+    // 2. Update Seconds (small, below the 7-seg block, right aligned)
     if (timeinfo.tm_sec != lastSec) {
         lastSec = timeinfo.tm_sec;
 
         char secStr[8];
         snprintf(secStr, sizeof(secStr), "%02d", timeinfo.tm_sec);
 
-        tft.fillRect(272, 64, 40, 32, COLOR_BG);
-        tft.setTextColor(COLOR_GRAY_MID, COLOR_BG);
-        tft.setTextDatum(TL_DATUM);
-        tft.drawString(secStr, 274, 66, 4);
+        tft.fillRect(286, 106, 28, 22, COLOR_BG);
+        tft.setTextColor(COLOR_RED, COLOR_BG);
+        tft.setTextDatum(TR_DATUM);
+        tft.drawString(secStr, 312, 108, 2);
     }
 
-    // 3. Update Date & Day (Font 2)
+    // 3. Update Date & Day (Font 2) — badge + ISO date, right aligned
     if (timeinfo.tm_mday != lastMday) {
         lastMday = timeinfo.tm_mday;
 
-        tft.fillRect(140, 116, 172, 28, COLOR_BG);
+        tft.fillRect(200, 130, 116, 48, COLOR_BG);
 
-        // Day abbreviation badge (Inverted white box)
+        // Day abbreviation badge — OUTLINE box ALWAYS WHITE
         const char *dayStr = DAYS_OF_WEEK[timeinfo.tm_wday];
-        tft.fillRoundRect(142, 118, 36, 18, 2, COLOR_WHITE);
+        bool isSunday = (timeinfo.tm_wday == 0);
+        tft.drawRoundRect(269, 132, 42, 20, 2, COLOR_WHITE);
         tft.setTextDatum(MC_DATUM);
-        tft.setTextColor(COLOR_BG, COLOR_WHITE);
-        tft.drawString(dayStr, 160, 127, 2);
+        tft.setTextColor(isSunday ? COLOR_RED : COLOR_WHITE, COLOR_BG);
+        tft.drawString(dayStr, 291, 141, 2); // Shifted X+1, Y-1 for perfect optical & mathematical center
 
-        // ISO Date String: YYYY-MM-DD
+        // ISO Date String: YYYY-MM-DD — line 2, below the badge
         char dateStr[16];
         snprintf(dateStr, sizeof(dateStr), "%04d-%02d-%02d",
                  timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday);
 
-        tft.setTextDatum(ML_DATUM);
+        tft.setTextDatum(MR_DATUM);
         tft.setTextColor(COLOR_GRAY_LIGHT, COLOR_BG);
-        tft.drawString(dateStr, 186, 127, 2);
+        tft.drawString(dateStr, 311, 167, 2);
     }
 }
 
@@ -504,7 +777,7 @@ void showAPSetupScreen() {
 }
 
 // ============================================================================
-// Auto-Brightness Logic (LDR on GPIO34: 3% minimum, 90% maximum)
+// Auto-Brightness Logic (LDR on GPIO34)
 // ============================================================================
 void setBrightness(int pct) {
     currentBrightness = constrain(pct, BRIGHT_MIN_PCT, BRIGHT_MAX_PCT);
@@ -512,7 +785,21 @@ void setBrightness(int pct) {
     ledcWrite(TFT_BL, duty);
 }
 
+// Map filtered ADC -> backlight %.
+// Concave (gamma) curve: bright rooms sit well below max instead of pegging to
+// 90%, while dark rooms stay readable rather than dropping to 3%.
+int ldrToPercent(int raw) {
+    if (raw <= LDR_BRIGHT_ADC) return BRIGHT_MAX_PCT;
+    if (raw >= LDR_DARK_ADC)   return BRIGHT_MIN_PCT;
+
+    float ratio = (float)(raw - LDR_BRIGHT_ADC) / (float)(LDR_DARK_ADC - LDR_BRIGHT_ADC);
+    float shaped = powf(ratio, LDR_CURVE_GAMMA);   // <1 = concave
+    return (int)(BRIGHT_MAX_PCT - shaped * (BRIGHT_MAX_PCT - BRIGHT_MIN_PCT) + 0.5f);
+}
+
 void autoBrightnessTick() {
+    if (manualBrightness) return; // Controlled manually by Hermes
+
     unsigned long now = millis();
     if (now - lastBrightnessTick < 200) return;
     lastBrightnessTick = now;
@@ -524,274 +811,224 @@ void autoBrightnessTick() {
     }
     int raw = sum / 16;
 
-    // Exponential Moving Average filter (faster response: / 4)
+    // Slow EMA: /8 instead of /4 so a shadow or hand passing by does not
+    // swing the panel. 200ms tick -> ~1.2s to settle 63%.
     if (ldrFiltered < 0) {
         ldrFiltered = raw;
     } else {
-        ldrFiltered += (raw - ldrFiltered) / 4;
+        ldrFiltered += (raw - ldrFiltered) / 8;
     }
 
-    // Map: raw nhỏ = phòng sáng (LDR_BRIGHT_ADC ~200) -> 90%
-    //      raw lớn = trời tối   (LDR_DARK_ADC ~1700)  -> 3%
-    int targetPct;
-    if (ldrFiltered <= LDR_BRIGHT_ADC) {
-        targetPct = BRIGHT_MAX_PCT; // 90%
-    } else if (ldrFiltered >= LDR_DARK_ADC) {
-        targetPct = BRIGHT_MIN_PCT; // 3%
-    } else {
-        float ratio = (float)(ldrFiltered - LDR_BRIGHT_ADC) / (float)(LDR_DARK_ADC - LDR_BRIGHT_ADC);
-        targetPct = BRIGHT_MAX_PCT - (int)(ratio * (BRIGHT_MAX_PCT - BRIGHT_MIN_PCT) + 0.5f);
-    }
-
-    targetPct = constrain(targetPct, BRIGHT_MIN_PCT, BRIGHT_MAX_PCT);
-
-    // Update if changed
-    if (targetPct != currentBrightness) {
-        setBrightness(targetPct);
-    }
-}
-
-// ============================================================================
-// Direct Stream OTA Update (Follows GitHub 302 -> AWS S3 redirect reliably)
-// ============================================================================
-bool performDirectOTA(const String &downloadUrl, String &failReason) {
-    Serial.printf("[OTA] Resolving download URL: %s\n", downloadUrl.c_str());
-
-    String finalUrl = downloadUrl;
-
-    // STEP 1: Resolve 302 Redirect from GitHub to AWS S3
-    {
-        WiFiClientSecure client;
-        client.setInsecure();
-
-        HTTPClient http;
-        http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-        http.setTimeout(12000);
-        http.begin(client, downloadUrl);
-        http.addHeader("User-Agent", "CYD-Pixel-Clock");
-
-        const char *headerKeys[] = {"Location"};
-        http.collectHeaders(headerKeys, 1);
-
-        int code = http.GET();
-        Serial.printf("[OTA] Redirect check code: %d\n", code);
-
-        if (code == 301 || code == 302) {
-            String loc = http.header("Location");
-            if (loc.length() > 0) {
-                finalUrl = loc;
-                Serial.printf("[OTA] Found S3 direct URL: %s\n", finalUrl.c_str());
-            } else {
-                Serial.println("[OTA] Redirect 302 but Location header empty!");
-                failReason = "NO REDIRECT LOC";
-                http.end();
-                return false;
-            }
-        } else if (code != 200) {
-            Serial.printf("[OTA] Unexpected redirect check code: %d\n", code);
-            failReason = String("GH HTTP ") + code;
-            http.end();
-            return false;
-        }
-        http.end();
-    }
-
-    // STEP 2: Download stream from final URL with a fresh client socket
-    {
-        WiFiClientSecure otaClient;
-        otaClient.setInsecure();
-
-        HTTPClient http;
-        http.setTimeout(25000);
-        http.begin(otaClient, finalUrl);
-        http.addHeader("User-Agent", "CYD-Pixel-Clock");
-
-        int httpCode = http.GET();
-        Serial.printf("[OTA] S3 GET code: %d\n", httpCode);
-
-        if (httpCode != HTTP_CODE_OK) {
-            Serial.printf("[OTA] S3 GET failed, code: %d\n", httpCode);
-            failReason = String("S3 HTTP ") + httpCode;
-            http.end();
-            return false;
-        }
-
-        int contentLength = http.getSize();
-        Serial.printf("[OTA] Content-Length: %d bytes\n", contentLength);
-
-        if (contentLength <= 0) {
-            Serial.println("[OTA] Invalid content length");
-            failReason = "BAD CONTENT-LEN";
-            http.end();
-            return false;
-        }
-
-        if (!Update.begin(contentLength)) {
-            Serial.printf("[OTA] Update.begin failed! Error: %s\n", Update.errorString());
-            failReason = String("UPD ERR ") + Update.getError();
-            http.end();
-            return false;
-        }
-
-        NetworkClient *stream = http.getStreamPtr();
-        uint8_t buff[1024];
-        size_t totalWritten = 0;
-        int lastPct = -1;
-        unsigned long lastDataTime = millis();
-
-        while (http.connected() && (totalWritten < (size_t)contentLength)) {
-            size_t availableBytes = stream->available();
-            if (availableBytes > 0) {
-                lastDataTime = millis();
-                size_t bytesToRead = (availableBytes > sizeof(buff)) ? sizeof(buff) : availableBytes;
-                size_t bytesRead = stream->readBytes(buff, bytesToRead);
-
-                size_t bytesWritten = Update.write(buff, bytesRead);
-                if (bytesWritten > 0) {
-                    totalWritten += bytesWritten;
-                }
-
-                int pct = (totalWritten * 100) / contentLength;
-                if (pct != lastPct) {
-                    lastPct = pct;
-                    tft.fillRect(144, 203, 164, 4, COLOR_GRAY_DARK);
-                    tft.fillRect(144, 203, (164 * pct) / 100, 4, COLOR_BG);
-                }
-            } else {
-                if (millis() - lastDataTime > 10000) {
-                    Serial.println("[OTA] Stream read timeout!");
-                    break;
-                }
-            }
-            delay(1);
-        }
-
-        http.end();
-
-        if (totalWritten != (size_t)contentLength) {
-            Serial.printf("[OTA] Written %u / %d bytes, incomplete!\n", totalWritten, contentLength);
-            failReason = "STREAM INCOMPLETE";
-            Update.abort();
-            return false;
-        }
-
-        if (!Update.end()) {
-            Serial.printf("[OTA] Update.end failed! Error: %s\n", Update.errorString());
-            failReason = "UPDATE END FAIL";
-            return false;
-        }
-
-        if (!Update.isFinished()) {
-            Serial.println("[OTA] Update not finished!");
-            failReason = "NOT FINISHED";
-            return false;
-        }
-
-        Serial.println("[OTA] Update successful!");
-        return true;
-    }
-}
-
-// ============================================================================
-// GitHub OTA Updater (Public Releases, Zero Leaks)
-// ============================================================================
-void checkGitHubOTA(bool manual) {
-    Serial.println("[OTA] Checking GitHub for updates...");
-
-    if (manual) {
-        tft.fillRect(136, 150, 180, 58, COLOR_BG);
-        tft.fillRoundRect(140, 154, 172, 50, 3, COLOR_GRAY_DARK);
-        tft.setTextColor(COLOR_WHITE, COLOR_GRAY_DARK);
-        tft.setTextDatum(MC_DATUM);
-        tft.drawString("CHECKING GITHUB...", 226, 179, 2);
-    }
-
-    if (WiFi.status() != WL_CONNECTED) {
-        if (manual) {
-            tft.fillRoundRect(140, 154, 172, 50, 3, COLOR_GRAY_DARK);
-            tft.drawString("NO WIFI CONNECTED", 226, 179, 2);
-            delay(2000);
-            tft.fillRect(136, 150, 180, 58, COLOR_BG);
-        }
+    // Dead-band: ignore small drifts so the backlight does not flicker.
+    if (lastAppliedLdr >= 0 && abs(ldrFiltered - lastAppliedLdr) < LDR_DEADBAND) {
         return;
     }
 
-    WiFiClientSecure client;
-    client.setInsecure(); // GitHub redirect to AWS S3 CDN
+    int targetPct = ldrToPercent(ldrFiltered);
+    targetPct = constrain(targetPct, BRIGHT_MIN_PCT, BRIGHT_MAX_PCT);
 
-    HTTPClient http;
-    String url = String("https://api.github.com/repos/") + GITHUB_REPO + "/releases/latest";
-    http.begin(client, url);
-    http.addHeader("User-Agent", "CYD-Pixel-Clock");
-
-    int httpCode = http.GET();
-    if (httpCode == HTTP_CODE_OK) {
-        String payload = http.getString();
-        JsonDocument doc;
-        DeserializationError err = deserializeJson(doc, payload);
-        if (!err) {
-            const char* tag_name = doc["tag_name"];
-            Serial.printf("[OTA] Latest tag: %s, current: %s\n", tag_name, FIRMWARE_VERSION);
-
-            if (tag_name && strcmp(tag_name, FIRMWARE_VERSION) != 0) {
-                // Find firmware.bin download URL specifically
-                JsonArray assets = doc["assets"];
-                String bin_url = "";
-                for (JsonObject asset : assets) {
-                    const char* name = asset["name"];
-                    if (name && (strcmp(name, "firmware.bin") == 0 || strstr(name, ".bin"))) {
-                        bin_url = asset["browser_download_url"].as<String>();
-                        break;
-                    }
-                }
-                http.end(); // Free API HTTP connection and heap before starting OTA download
-
-                if (bin_url.length() > 0) {
-                    // Visual feedback
-                    tft.fillRoundRect(140, 145, 172, 65, 3, COLOR_WHITE);
-                    tft.setTextColor(COLOR_BG, COLOR_WHITE);
-                    tft.setTextDatum(MC_DATUM);
-                    tft.drawString("FOUND NEW RELEASE!", 226, 160, 1);
-                    tft.drawString(tag_name, 226, 175, 2);
-                    tft.drawString("FLASHING OTA...", 226, 195, 1);
-
-                    switchMode(MUSE_MODE_LAPTOP);
-
-                    String failReason = "FAIL";
-                    bool ok = performDirectOTA(bin_url, failReason);
-                    if (ok) {
-                        Serial.println("[OTA] Update OK! Rebooting...");
-                        tft.drawString("SUCCESS! REBOOT...", 226, 195, 1);
-                        delay(1000);
-                        ESP.restart();
-                    } else {
-                        Serial.printf("[OTA] Update failed: %s\n", failReason.c_str());
-                        tft.drawString(failReason, 226, 195, 1);
-                        delay(3500);
-                        tft.fillRect(136, 145, 180, 68, COLOR_BG);
-                    }
-                }
-            } else {
-                Serial.println("[OTA] Firmware is up to date.");
-                if (manual) {
-                    tft.fillRoundRect(140, 154, 172, 50, 3, COLOR_GRAY_DARK);
-                    tft.setTextColor(COLOR_WHITE, COLOR_GRAY_DARK);
-                    tft.drawString("ALREADY LATEST!", 226, 172, 2);
-                    tft.drawString(FIRMWARE_VERSION, 226, 190, 1);
-                    delay(2000);
-                    tft.fillRect(136, 150, 180, 58, COLOR_BG);
-                }
-            }
-        }
-    } else {
-        if (manual) {
-            tft.fillRoundRect(140, 154, 172, 50, 3, COLOR_GRAY_DARK);
-            tft.setTextColor(COLOR_WHITE, COLOR_GRAY_DARK);
-            tft.drawString("CHECK FAILED", 226, 172, 2);
-            tft.drawString(String("HTTP ") + httpCode, 226, 190, 1);
-            delay(2000);
-            tft.fillRect(136, 150, 180, 58, COLOR_BG);
-        }
+    // Only touch PWM on a real change (>= 2%), never micro-step
+    if (abs(targetPct - currentBrightness) >= 2) {
+        setBrightness(targetPct);
+        lastAppliedLdr = ldrFiltered;
     }
-    http.end();
+}
+
+// ============================================================================
+// REST API Server for Hermes Remote Control
+// ============================================================================
+void setupRestApi() {
+    // GET /api/status - Query current status
+    server.on("/api/status", HTTP_GET, []() {
+        JsonDocument doc;
+        doc["status"] = "ok";
+        doc["version"] = FIRMWARE_VERSION;
+        doc["mode"] = (int)currentMode;
+        doc["hermes_connected"] = hermesConnected;
+        doc["brightness"] = currentBrightness;
+        doc["brightness_auto"] = !manualBrightness;
+        doc["ldr_raw"] = ldrFiltered;
+        doc["ip"] = WiFi.localIP().toString();
+        doc["weather_valid"] = weatherData.valid;
+        if (weatherData.valid) {
+            doc["today_temp"] = weatherData.todayTemp;
+            doc["today_rain"] = weatherData.todayRain;
+            doc["today_icon"] = weatherData.todayIcon;
+            doc["tom_temp"] = weatherData.tomTemp;
+            doc["tom_rain"] = weatherData.tomRain;
+            doc["tom_icon"] = weatherData.tomIcon;
+        }
+
+        String response;
+        serializeJson(doc, response);
+        server.send(200, "application/json", response);
+    });
+
+    // POST /api/brightness - Set brightness level or enable auto mode
+    // Body: {"brightness": 10..100} or {"auto": true}
+    server.on("/api/brightness", HTTP_POST, []() {
+        if (!server.hasArg("plain")) {
+            server.send(400, "application/json", "{\"error\":\"Missing body\"}");
+            return;
+        }
+
+        JsonDocument doc;
+        DeserializationError err = deserializeJson(doc, server.arg("plain"));
+        if (err) {
+            server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+            return;
+        }
+
+        lastActivityTime = millis();
+
+        if (doc.containsKey("auto") && doc["auto"].as<bool>()) {
+            manualBrightness = false;
+        } else if (doc.containsKey("brightness")) {
+            int b = doc["brightness"].as<int>();
+            manualBrightness = true;
+            setBrightness(b);
+        }
+
+        server.send(200, "application/json", "{\"status\":\"ok\"}");
+    });
+
+    // POST /api/muse - Change Muse state / trigger animation
+    // Body: {"state": "THINKING" | "LAPTOP" | "HAPPY" | "SLEEP" | "BORED" | "IDLE" | "LISTEN"}
+    server.on("/api/muse", HTTP_POST, []() {
+        if (!server.hasArg("plain")) {
+            server.send(400, "application/json", "{\"error\":\"Missing body\"}");
+            return;
+        }
+
+        JsonDocument doc;
+        DeserializationError err = deserializeJson(doc, server.arg("plain"));
+        if (err) {
+            server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+            return;
+        }
+
+        const char *state = doc["state"];
+        if (!state) {
+            server.send(400, "application/json", "{\"error\":\"Missing state\"}");
+            return;
+        }
+
+        Serial.printf("[API] Set state: %s\n", state);
+
+        // Mark heartbeat received from Hermes
+        lastHermesHeartbeat = millis();
+        lastActivityTime = millis();
+        if (!hermesConnected) {
+            hermesConnected = true;
+            drawBottomStatus();
+        }
+
+        if (strcmp(state, "THINKING") == 0) {
+            isHappyReaction = false;
+            baseMode = MUSE_MODE_THINKING;
+            switchMode(MUSE_MODE_THINKING);
+        } else if (strcmp(state, "SPEAKING") == 0) {
+            isHappyReaction = false;
+            baseMode = MUSE_MODE_SPEAKING;
+            switchMode(MUSE_MODE_SPEAKING);
+        } else if (strcmp(state, "WORKOUT") == 0 || strcmp(state, "EXERCISE") == 0) {
+            isHappyReaction = false;
+            baseMode = MUSE_MODE_WORKOUT;
+            switchMode(MUSE_MODE_WORKOUT);
+        } else if (strcmp(state, "WALK") == 0) {
+            isHappyReaction = false;
+            baseMode = MUSE_MODE_WALK;
+            switchMode(MUSE_MODE_WALK);
+        } else if (strcmp(state, "LAPTOP") == 0 || strcmp(state, "WORKING") == 0) {
+            isHappyReaction = false;
+            baseMode = MUSE_MODE_LAPTOP;
+            switchMode(MUSE_MODE_LAPTOP);
+        } else if (strcmp(state, "HAPPY") == 0 || strcmp(state, "SUCCESS") == 0) {
+            isHappyReaction = true;
+            reactionStartTime = millis();
+            switchMode(MUSE_MODE_LISTENING);
+        } else if (strcmp(state, "SLEEP") == 0) {
+            isHappyReaction = false;
+            baseMode = MUSE_MODE_SLEEPING;
+            switchMode(MUSE_MODE_SLEEPING);
+        } else if (strcmp(state, "BORED") == 0) {
+            isHappyReaction = false;
+            baseMode = MUSE_MODE_BORED;
+            switchMode(MUSE_MODE_BORED);
+        } else if (strcmp(state, "LISTEN") == 0) {
+            isHappyReaction = false;
+            baseMode = MUSE_MODE_LISTENING;
+            switchMode(MUSE_MODE_LISTENING);
+        } else if (strcmp(state, "IDLE") == 0) {
+            isHappyReaction = false;
+            baseMode = MUSE_MODE_IDLE;
+            switchMode(MUSE_MODE_IDLE);
+        }
+
+        doc.clear();
+        doc["status"] = "ok";
+        doc["mode"] = (int)currentMode;
+        String resp;
+        serializeJson(doc, resp);
+        server.send(200, "application/json", resp);
+    });
+
+    // POST /api/ping - Simple heartbeat ping from Hermes
+    server.on("/api/ping", HTTP_POST, []() {
+        lastHermesHeartbeat = millis();
+        if (!hermesConnected) {
+            hermesConnected = true;
+            drawBottomStatus();
+        }
+        server.send(200, "application/json", "{\"status\":\"pong\"}");
+    });
+
+    // POST /api/weather - Receive weather forecast for today & tomorrow
+    server.on("/api/weather", HTTP_POST, []() {
+        if (!server.hasArg("plain")) {
+            server.send(400, "application/json", "{\"error\":\"Missing body\"}");
+            return;
+        }
+
+        JsonDocument doc;
+        DeserializationError err = deserializeJson(doc, server.arg("plain"));
+        if (err) {
+            server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+            return;
+        }
+
+        lastHermesHeartbeat = millis();
+        lastActivityTime = millis();
+        if (!hermesConnected) {
+            hermesConnected = true;
+            drawBottomStatus();
+        }
+
+        // Support both nested and flat formats
+        if (doc.containsKey("today")) {
+            weatherData.todayTemp = doc["today"]["temp"] | 0;
+            weatherData.todayRain = doc["today"]["rain"] | 0;
+            weatherData.todayIcon = doc["today"]["icon"] | 0;
+        } else if (doc.containsKey("t_temp")) {
+            weatherData.todayTemp = doc["t_temp"] | 0;
+            weatherData.todayRain = doc["t_rain"] | 0;
+            weatherData.todayIcon = doc["t_icon"] | 0;
+        }
+
+        if (doc.containsKey("tom")) {
+            weatherData.tomTemp = doc["tom"]["temp"] | 0;
+            weatherData.tomRain = doc["tom"]["rain"] | 0;
+            weatherData.tomIcon = doc["tom"]["icon"] | 0;
+        } else if (doc.containsKey("m_temp")) {
+            weatherData.tomTemp = doc["m_temp"] | 0;
+            weatherData.tomRain = doc["m_rain"] | 0;
+            weatherData.tomIcon = doc["m_icon"] | 0;
+        }
+
+        weatherData.valid = true;
+        prefs.putBytes("weather", &weatherData, sizeof(weatherData));
+        drawWeather();
+
+        server.send(200, "application/json", "{\"status\":\"ok\"}");
+    });
 }

@@ -36,6 +36,7 @@ unsigned long lastFrameTime = 0;
 unsigned long lastClockUpdate = 0;
 volatile unsigned long lastHermesHeartbeat = 0;
 volatile bool hermesConnected = false;
+volatile unsigned long lastMuseStateTime = 0;   // last /api/muse command (LISTEN watchdog)
 
 int lastSec = -1;
 int lastMin = -1;
@@ -274,6 +275,25 @@ void loop() {
                 baseMode = MUSE_MODE_IDLE;
                 switchMode(MUSE_MODE_IDLE);
             }
+        }
+    } else if (!isHappyReaction &&
+               (currentMode == MUSE_MODE_LISTENING ||
+                currentMode == MUSE_MODE_THINKING ||
+                currentMode == MUSE_MODE_SPEAKING ||
+                currentMode == MUSE_MODE_LAPTOP)) {
+        // Stuck-state safety net. Hermes-driven poses are deliberately skipped by
+        // the idle ladder above, so a missed IDLE (agent restart, crashed hook,
+        // dropped POST) froze the pet on that pose until a manual reboot —
+        // "kẹt mãi ở LISTENING, restart thì hết".
+        const unsigned long limit = (currentMode == MUSE_MODE_LISTENING)
+                                        ? LISTEN_TIMEOUT_MS
+                                        : AGENT_MODE_TIMEOUT_MS;
+        const unsigned long sinceCmd = millis() - lastMuseStateTime;
+        if (!hermesConnected || sinceCmd > limit) {
+            Serial.printf("[MUSE] watchdog: mode %d stale (%lus) -> IDLE\n",
+                          (int)currentMode, sinceCmd / 1000UL);
+            baseMode = MUSE_MODE_IDLE;
+            switchMode(MUSE_MODE_IDLE);
         }
     }
 
@@ -912,6 +932,7 @@ void setupRestApi() {
             server.send(400, "application/json", "{\"error\":\"Missing state\"}");
             return;
         }
+        lastMuseStateTime = millis();   // refresh the LISTEN watchdog
 
         Serial.printf("[API] Set state: %s\n", state);
 

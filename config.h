@@ -32,8 +32,17 @@
 // ============================================================================
 // Firmware & OTA Configuration
 // ============================================================================
-#define FIRMWARE_VERSION "v1.1.13-companion"
+#define FIRMWARE_VERSION "v1.1.14-companion"
 #define GITHUB_REPO      "trongphuc2810/cyd-pixel-clock"
+
+// LISTEN watchdog: LISTENING is a Hermes-driven pose and the idle ladder skips
+// it, so a dropped "IDLE" (agent restart, crashed hook, lost POST) used to
+// freeze the pet on that pose until a manual reboot. Fall back after 2 minutes
+// with no new /api/muse command (or at once when the host link drops).
+#define LISTEN_TIMEOUT_MS 120000UL
+// THINKING/SPEAKING/LAPTOP can legitimately run longer (long tool calls), so
+// give them 5 minutes before the same safety net drops them back to IDLE.
+#define AGENT_MODE_TIMEOUT_MS 300000UL
 
 // ============================================================================
 // WiFi & Captive Portal Configuration (Zero hardcoded secrets)
